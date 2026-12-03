@@ -1,0 +1,13 @@
+logs/
+plugins/
+relatorio/
+evidencias/
+scripts/build_docx.py
+
+__pycache__/
+*.py[cod]
+.venv/
+.env
+
+.DS_Store
+Thumbs.db

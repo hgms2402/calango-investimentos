@@ -1,0 +1,237 @@
+# Estrutura distribuida Apache Airflow com CeleryExecutor - 3 Workers FIXOS
+# Calango Investimentos - Etapa 1
+
+x-airflow-common:
+  &airflow-common
+  image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:2.10.4}
+  environment:
+    &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://airflow:airflow@postgres/airflow
+    AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__PARALLELISM: '32'
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: '32'
+    AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: '16'
+    AIRFLOW__CELERY__WORKER_CONCURRENCY: ${AIRFLOW__CELERY__WORKER_CONCURRENCY:-2}
+    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+    MARKETPLACE_DB_HOST: postgres-marketplace
+    MARKETPLACE_DB_PORT: '5432'
+    MARKETPLACE_DB_NAME: ${MARKETPLACE_DB_NAME:-marketplace}
+    MARKETPLACE_DB_USER: ${MARKETPLACE_DB_USER:-calango}
+    MARKETPLACE_DB_PASSWORD: ${MARKETPLACE_DB_PASSWORD:-calango_pass}
+    SIMULATE_PROCESSING_SECONDS: ${SIMULATE_PROCESSING_SECONDS:-20}
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    redis:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+    postgres-marketplace:
+      condition: service_healthy
+  networks:
+    - calango-net
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: calango-postgres-airflow
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-airflow-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 10
+      start_period: 5s
+    restart: always
+    networks:
+      - calango-net
+
+  postgres-marketplace:
+    image: postgres:15-alpine
+    container_name: calango-postgres-marketplace
+    environment:
+      POSTGRES_USER: ${MARKETPLACE_DB_USER:-calango}
+      POSTGRES_PASSWORD: ${MARKETPLACE_DB_PASSWORD:-calango_pass}
+      POSTGRES_DB: ${MARKETPLACE_DB_NAME:-marketplace}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-marketplace-data:/var/lib/postgresql/data
+      - ./sql/init_marketplace.sql:/docker-entrypoint-initdb.d/init_marketplace.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "calango", "-d", "marketplace"]
+      interval: 5s
+      retries: 10
+      start_period: 5s
+    restart: always
+    networks:
+      - calango-net
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: calango-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: always
+    networks:
+      - calango-net
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: calango-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/logs /opt/airflow/dags /opt/airflow/plugins
+        airflow db migrate
+        airflow users create \
+          --username ${_AIRFLOW_WWW_USER_USERNAME:-airflow} \
+          --password ${_AIRFLOW_WWW_USER_PASSWORD:-airflow} \
+          --firstname Calango \
+          --lastname Admin \
+          --role Admin \
+          --email admin@calango.com.br || true
+    environment:
+      <<: *airflow-common-env
+    user: "${AIRFLOW_UID:-50000}:0"
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: calango-airflow-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: calango-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-triggerer:
+    <<: *airflow-common
+    container_name: calango-airflow-triggerer
+    command: triggerer
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  flower:
+    <<: *airflow-common
+    container_name: calango-flower
+    command: celery flower
+    ports:
+      - "5555:5555"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:5555/"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # --- 3 WORKERS FIXOS ---
+  airflow-worker-1:
+    <<: *airflow-common
+    container_name: calango-worker-fixed-1
+    hostname: worker-fixed-1
+    command: celery worker
+    stop_signal: SIGTERM
+    stop_grace_period: 120s
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker-2:
+    <<: *airflow-common
+    container_name: calango-worker-fixed-2
+    hostname: worker-fixed-2
+    command: celery worker
+    stop_signal: SIGTERM
+    stop_grace_period: 120s
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker-3:
+    <<: *airflow-common
+    container_name: calango-worker-fixed-3
+    hostname: worker-fixed-3
+    command: celery worker
+    stop_signal: SIGTERM
+    stop_grace_period: 120s
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  postgres-airflow-data:
+  postgres-marketplace-data:
+
+networks:
+  calango-net:
+    name: calango-net
